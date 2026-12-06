@@ -317,6 +317,9 @@ def selftest():
         apply(op_claim, 'beta', 'signing')
         r = refused(hold, 'alpha', 'signing', [sys.executable, '-c', 'pass'], 0.0, 0.01)
         check('hold on a busy resource gives up after the wait and refuses', r is not None)
+        probe = 'import sys; sys.exit(0 if sys.argv[1:] == ["--", "x"] else 5)'
+        code = main(['--session', 'alpha', 'hold', 'gpu', '--wait', '0.01', '--', sys.executable, '-c', probe, '--', 'x'])
+        check('hold from the command line: --wait is an option, the command keeps its own --', code == 0)
         check('end drops the leases of the session',
               sorted(l['key'] for l in apply(op_end, 'beta')) == ['device:test-phone', 'signing'])
         check('after end nothing of "beta" is held', not any(l['session'] == 'beta' for l in load()['leases']))
@@ -351,9 +354,15 @@ def main(argv=None):
     p = sub.add_parser('hold')
     p.add_argument('resource')
     p.add_argument('--wait', type=float, default=60, help='minutes to wait for a busy resource')
-    p.add_argument('command', nargs=argparse.REMAINDER)
+    p.epilog = 'the command goes after --: hold port:8080 --wait 30 -- npm test'
     sub.add_parser('status')
     sub.add_parser('end')
+    # the command of hold is everything after the first -- (cut here: argparse.REMAINDER differs between versions
+    # and must not eat --wait or the command's own --)
+    tail = None
+    if 'hold' in argv and '--' in argv[argv.index('hold'):]:
+        cut = argv.index('--', argv.index('hold'))
+        argv, tail = argv[:cut], argv[cut + 1:]
     a = ap.parse_args(argv)
     name = a.session if a.cmd != 'start' else a.name
     try:
@@ -378,7 +387,7 @@ def main(argv=None):
             freed = apply(op_end, name)
             print(f'session "{name}" ended; leases dropped: {", ".join(l["key"] for l in freed) or "none"}')
         elif a.cmd == 'hold':
-            cmd = [c for c in a.command if c != '--'] if a.command[:1] == ['--'] else a.command
+            cmd = tail
             if not cmd:
                 print('hold needs a command after --', file=sys.stderr)
                 return 2
