@@ -21,6 +21,7 @@ git clone https://github.com/meoraworld-stack/meora-agent-studio.git && cd meora
 | [`studio/leases.py`](studio/leases.py) | **Leases on shared resources.** A device, a port, a signing identity, a GPU can have one user at a time. Claim, release, reclaim after a crash, or `hold` a resource while a command runs. Atomic under `flock`, token-protected, refuses with a next step. |
 | [`studio/git_rules.py`](studio/git_rules.py) + [`hooks/`](hooks) | **Git guard for every process** (agents, SSH, cron): author and committer email, push only to the studio's own GitHub, and no push that drops commits on the remote (rewrite, unfetched remote tip, deleting `main`, deleting a branch whose commits live nowhere else), with local `git replace` and grafts ignored. Catches merges and cherry-picks, which never run `pre-commit`. |
 | [`studio/guard_git.py`](studio/guard_git.py) | **Claude Code `PreToolUse` hook** that refuses the git commands that wreck a shared working copy: `stash`, `clean`, `reset --hard`, `checkout -- .`, `add -A`, bare `commit` (or `commit -- .`), `--amend`, force push, `branch -D`, `rm -rf` of a repository, hook bypasses, `gh auth switch`, also when hidden in a git alias or behind `timeout`, `nice`, `sudo`. |
+| [`studio/guard_handoff.py`](studio/guard_handoff.py) | **Claude Code session hand-off guard** (`PreToolUse`, `PreCompact`, `UserPromptSubmit`). Blocks spawning new helpers (`Agent`/`Task`, `codex exec`, `grok_launch.py`, `council.py grok`) once a lead session crosses 350k tokens, hits a 2nd compaction (or grows back to 200k after the 1st), or runs active for 6h — while keeping commits, edits, and lease release unblocked so the lead must hand off to a fresh session instead of spiraling through auto-compactions. |
 | [`studio/council.py`](studio/council.py) | **Council of models.** Runs Grok headless as a read-only critic (`--permission-mode plan`, no memory, MCP denied) and checks that a council folder is complete before a decision is called made. |
 | [`studio/grok_launch.py`](studio/grok_launch.py) | **Grok launcher.** Pins the model, switches off Claude-compatibility inheritance (agents, hooks, MCP, rules from `~/.claude`), and `--inspect` verifies against `grok inspect --json` that nothing denied was loaded. Opens Grok in `bypassPermissions` (the studio's agents run unattended behind the git hooks); `--ask` keeps Grok's permission prompts. |
 
@@ -90,6 +91,25 @@ The first layer exists only for the agent that cooperates with it (it can be byp
 Claude Code). The second layer sits in git itself and holds for every process, so the rules that must never be
 broken (a work email in public history, a force push over a neighbour's commits) live there.
 
+### Session hand-off barrier
+
+A written rule ("hand off before compaction") fails at the exact moment it is needed, because an auto-compacted
+lead session forgets the rule too. Built after a 17-hour overnight lead session compacted 21 times without handing
+off, `guard_handoff.py` enforces the boundary in code:
+
+```mermaid
+flowchart TB
+    Call[lead spawns a helper<br/>Agent / Task / codex exec / grok_launch / council grok] --> Check{guard_handoff.py<br/>transcript + PreCompact log}
+    Check -- "< 300k, 0 compacts" --> Allow[allow]
+    Check -- "300k–349k, 1st compact (< 200k),<br/>or >= 4h active" --> Warn[allow + amber warning<br/>finish step, prepare hand-off]
+    Check -- ">= 350k, 1st compact + >= 200k,<br/>2nd compact, or >= 6h active" --> Deny[deny with five-part reason<br/>commits, edits & leases end stay open]
+```
+
+Subagents (`agent_id` / `agent_type` in the hook event) and idle daytime tabs (`< 150k` tokens, 0 compactions) are
+never blocked. `PreCompact` logs to `compacts.jsonl` in `$STUDIO_STATE_DIR` so the guard closes the race window
+before Claude Code flushes `compact_boundary` to the transcript. Thresholds and extra dispatcher commands can be
+tuned under `"handoff"` in `studio.json`; emergency bypass is `STUDIO_SKIP_HANDOFF_GUARD=1`.
+
 ## Quick start (under 60 seconds)
 
 ```bash
@@ -100,7 +120,7 @@ cp studio.example.json studio.json          # then edit: your email, your GitHub
 # 1. git guard for this repository
 git config core.hooksPath "$PWD/hooks"
 
-# 2. Claude Code hook: merge examples/claude-settings.json into .claude/settings.json
+# 2. Claude Code hooks (git guard + session hand-off guard): merge examples/claude-settings.json into .claude/settings.json
 
 # 3. leases
 python3 studio/leases.py start "Night run"
@@ -146,6 +166,7 @@ python3 selftest.py            # everything
 python3 studio/leases.py --selftest
 python3 studio/git_rules.py --selftest      # builds real git repos and bare remotes in a temp folder
 python3 studio/guard_git.py --selftest      # 127 command cases
+python3 studio/guard_handoff.py --selftest  # compaction, token, age & wrapper cases
 ```
 
 Limits worth knowing: `guard_git.py` is a seatbelt for cooperative agents, not a sandbox. It does not expand shell

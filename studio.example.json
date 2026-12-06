@@ -17,5 +17,16 @@
   },
   "leases": {
     "resources": ["device:test-phone", "device:test-tablet", "port:8080", "signing", "gpu"]
+  },
+  "handoff": {
+    "warn_tokens": 300000,
+    "handoff_tokens": 350000,
+    "post_compact_tokens": 200000,
+    "hard_compacts": 2,
+    "warn_age_hours": 4.0,
+    "hard_age_hours": 6.0,
+    "age_min_tokens": 150000,
+    "helper_scripts": ["grok_launch.py"],
+    "helper_commands": [["codex", "exec"], ["codex", "e"], ["council.py", "grok"]]
   }
 }

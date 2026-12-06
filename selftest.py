@@ -15,6 +15,7 @@ MODULES = [
     ('leases', ['studio/leases.py', '--selftest']),
     ('git_rules (real git, local remotes)', ['studio/git_rules.py', '--selftest']),
     ('guard_git (PreToolUse hook)', ['studio/guard_git.py', '--selftest']),
+    ('guard_handoff (session hand-off hook)', ['studio/guard_handoff.py', '--selftest']),
     ('council', ['studio/council.py', '--selftest']),
     ('council check on the example folder', ['studio/council.py', 'check', 'examples/council/run']),
     ('grok_launch', ['studio/grok_launch.py', '--selftest']),

@@ -1,10 +1,31 @@
 {
   "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/studio/guard_handoff.py\"", "timeout": 10 }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          { "type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/studio/guard_handoff.py\"", "timeout": 10 }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "Bash",
         "hooks": [
-          { "type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/studio/guard_git.py\"" }
+          { "type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/studio/guard_git.py\"" },
+          { "type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/studio/guard_handoff.py\"", "timeout": 10 }
+        ]
+      },
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          { "type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/studio/guard_handoff.py\"", "timeout": 10 }
         ]
       }
     ]
