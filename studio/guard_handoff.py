@@ -6,7 +6,8 @@ earlier decisions, and burns quotas in loops. A written rule ("hand off before c
 the exact moment it is needed, because a compacted session forgets the rule too.
 
 This hook puts a technical barrier on launching new helpers (Claude Code Agent/Task subagents and
-Bash calls to `codex exec`, `grok_launch.py`, `council.py`, or custom dispatchers) while keeping
+Bash calls to `codex exec`, `grok` (`-p`, `--prompt-file`, `agent`), `grok_launch.py`,
+`council.py grok`, or custom dispatchers) while keeping
 commits, file edits, status checks, and hand-off preparation unblocked:
 
   * amber (warning via additionalContext; finish the current step):
@@ -374,6 +375,65 @@ def _strip_wrappers(seg):
     return seg[i:]
 
 
+_XARGS_VALUE_OPTS = {
+    '-I', '-i', '-n', '-P', '-L', '-s', '-a', '-d', '-E', '-e', '-J',
+    '--replace', '--max-args', '--max-procs', '--max-lines', '--max-chars',
+    '--arg-file', '--delimiter', '--eof', '--exit',
+}
+
+
+def _after_xargs(seg):
+    """The command xargs will run, or [] when xargs has no command of its own."""
+    i = 1
+    while i < len(seg):
+        tok = seg[i]
+        if tok == '--':
+            return seg[i + 1:]
+        if tok.startswith('-'):
+            i += 1
+            base = tok.split('=', 1)[0]
+            if base in _XARGS_VALUE_OPTS and '=' not in tok and i < len(seg) and not seg[i].startswith('-'):
+                i += 1
+            continue
+        return seg[i:]
+    return []
+
+
+def _grok_starts_session(argv):
+    """True for a headless prompt or `grok agent`. `grok --help` and `grok version` are not sessions."""
+    i = 1
+    positionals = []
+    while i < len(argv):
+        tok = argv[i]
+        if tok in ('-p', '--single', '--prompt-file', '--prompt-json'):
+            return True
+        if tok == '--':
+            return i + 1 < len(argv)
+        if tok.startswith('-'):
+            i += 1
+            continue
+        positionals.append(tok)
+        i += 1
+    return bool(positionals) and positionals[0] == 'agent'
+
+
+def _payload_names_helper(payload, cfg, depth):
+    """True when a `python -c` string launches a helper, including via os.system."""
+    if not payload:
+        return False
+    if is_helper_launch(payload, cfg, _depth=depth + 1):
+        return True
+    low = payload.lower()
+    for name in cfg.get('helper_scripts') or ():
+        if str(name).lower() in low:
+            return True
+    if re.search(r'council(?:\.py)?[^\n]{0,80}\bgrok\b', payload):
+        return True
+    if re.search(r'\bgrok\b', payload) and re.search(r'(--prompt-file|--single|\s-p\b|\bagent\b)', payload):
+        return True
+    return False
+
+
 def is_helper_launch(command, cfg=None, _depth=0):
     """True when a Bash command launches another agent/helper session."""
     if not command or not isinstance(command, str) or _depth > 4:
@@ -397,20 +457,43 @@ def is_helper_launch(command, cfg=None, _depth=0):
                         return True
                     break
             continue
+        if head == 'xargs':
+            rest = _after_xargs(seg)
+            if rest and is_helper_launch(shlex.join(rest), cfg, _depth=_depth + 1):
+                return True
+            continue
 
         # Resolve `python3 [flags] <script> [args]` or direct `<executable> [args]`
         idx = 0
+        python_inline = False
         if head.startswith('python'):
             idx = 1
             while idx < len(seg) and seg[idx].startswith('-'):
-                if seg[idx] in ('-c', '-m'):
-                    idx = len(seg)
+                flag = seg[idx]
+                if flag == '-c':
+                    python_inline = True
+                    payload = seg[idx + 1] if idx + 1 < len(seg) else ''
+                    if _payload_names_helper(payload, cfg, _depth):
+                        return True
+                    break
+                if flag == '-m':
+                    python_inline = True
+                    module = seg[idx + 1] if idx + 1 < len(seg) else ''
+                    rest = seg[idx + 2:]
+                    mod_base = module.split('.')[-1]
+                    positional = [t for t in rest if not t.startswith('-')]
+                    if mod_base == 'council' and positional and positional[0] == 'grok':
+                        return True
                     break
                 idx += 1
-        if idx >= len(seg):
+        if python_inline or idx >= len(seg):
             continue
 
         target = os.path.basename(seg[idx])
+        if target == 'grok':
+            if _grok_starts_session(seg[idx:]):
+                return True
+            continue
         if target in helper_scripts:
             return True
 
@@ -671,6 +754,17 @@ def selftest():
             ('python3 studio/leases.py end', False),
             ('git commit -m "fix council.py grok" -- README.md', False),
             ('echo "codex exec"', False),
+            ('grok -p "review"', True),
+            ('grok --prompt-file task.md', True),
+            ('grok agent', True),
+            ('grok --help', False),
+            ('grok version', False),
+            ('python3 -m studio.council grok q.md a.md', True),
+            ('python3 -m studio.council check run', False),
+            ('python3 -c "import os; os.system(\'python3 studio/grok_launch.py\')"', True),
+            ('python3 -c "print(1)"', False),
+            ('xargs -I{} python3 grok_launch.py', True),
+            ('xargs ls', False),
         ):
             res = verdict({'hook_event_name': 'PreToolUse', 'tool_name': 'Bash',
                            'tool_input': {'command': cmd}, 'transcript_path': str(tx_high)}, env, now)

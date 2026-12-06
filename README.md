@@ -21,8 +21,8 @@ git clone https://github.com/meoraworld-stack/meora-agent-studio.git && cd meora
 | [`studio/leases.py`](studio/leases.py) | **Leases on shared resources.** A device, a port, a signing identity, a GPU can have one user at a time. Claim, release, reclaim after a crash, or `hold` a resource while a command runs. Atomic under `flock`, token-protected, refuses with a next step. |
 | [`studio/git_rules.py`](studio/git_rules.py) + [`hooks/`](hooks) | **Git guard for every process** (agents, SSH, cron): author and committer email, push only to the studio's own GitHub, and no push that drops commits on the remote (rewrite, unfetched remote tip, deleting `main`, deleting a branch whose commits live nowhere else), with local `git replace` and grafts ignored. Catches merges and cherry-picks, which never run `pre-commit`. |
 | [`studio/guard_git.py`](studio/guard_git.py) | **Claude Code `PreToolUse` hook** that refuses the git commands that wreck a shared working copy: `stash`, `clean`, `reset --hard`, `checkout -- .`, `add -A`, bare `commit` (or `commit -- .`), `--amend`, force push, `branch -D`, `rm -rf` of a repository, hook bypasses, `gh auth switch`, also when hidden in a git alias or behind `timeout`, `nice`, `sudo`. |
-| [`studio/guard_handoff.py`](studio/guard_handoff.py) | **Claude Code session hand-off guard** (`PreToolUse`, `PreCompact`, `UserPromptSubmit`). Blocks spawning new helpers (`Agent`/`Task`, `codex exec`, `grok_launch.py`, `council.py grok`) once a lead session crosses 350k tokens, hits a 2nd compaction (or grows back to 200k after the 1st), or runs active for 6h — while keeping commits, edits, and lease release unblocked so the lead must hand off to a fresh session instead of spiraling through auto-compactions. |
-| [`studio/council.py`](studio/council.py) | **Council of models.** Runs Grok headless as a read-only critic (`--permission-mode plan`, no memory, MCP denied) and checks that a council folder is complete before a decision is called made. |
+| [`studio/guard_handoff.py`](studio/guard_handoff.py) | **Claude Code session hand-off guard** (`PreToolUse`, `PreCompact`, `UserPromptSubmit`). Blocks spawning new helpers (`Agent`/`Task`, `codex exec`, `grok -p` / `--prompt-file` / `agent`, `grok_launch.py`, `council.py grok`, including via `python -m`, `python -c`, and `xargs`) once a lead session crosses 350k tokens, hits a 2nd compaction (or grows back to 200k after the 1st), or runs active for 6h — while keeping commits, edits, and lease release unblocked so the lead must hand off to a fresh session instead of spiraling through auto-compactions. |
+| [`studio/council.py`](studio/council.py) | **Council of models.** Runs Grok headless as a read-only critic (`--permission-mode plan`, no memory, MCP denied, `--output-format json`, `--rules` that forbid creating files). Optional `--json-schema`. Checks that a council folder is complete before a decision is called made. |
 | [`studio/grok_launch.py`](studio/grok_launch.py) | **Grok launcher.** Pins the model, switches off Claude-compatibility inheritance (agents, hooks, MCP, rules from `~/.claude`), and `--inspect` verifies against `grok inspect --json` that nothing denied was loaded. Opens Grok in `bypassPermissions` (the studio's agents run unattended behind the git hooks); `--ask` keeps Grok's permission prompts. |
 
 Every refusal in the tools has the same five parts: **what** was stopped, **why**, **how to fix**, **what to do
@@ -135,19 +135,21 @@ python3 studio/council.py grok examples/council/run/00_Question.md answer.md --p
 python3 studio/council.py check examples/council/run
 ```
 
+A captured review of this repository, with reproduction commands, is [`examples/grok_review.md`](examples/grok_review.md). The files under `examples/council/` are a format example for `check`, not that review. `AGENTS.md` is the note Grok Build reads in this tree.
+
 Configuration is one JSON file, `studio.json` (see [`studio.example.json`](studio.example.json)); point
 `STUDIO_CONFIG` at another path if you prefer. Leases keep their state in `$STUDIO_STATE_DIR`
 (default `~/.local/state/agent-studio`).
 
 ## From the production studio
 
-Figures from MEORA's own records on 2026-12-05 (its main repository starts on 2026-09-27):
+Figures from MEORA's own records. The main repository starts on 2026-09-27. Sessions and decisions below were counted on 2026-12-05 and were not re-counted for this revision. Commits were counted on 2026-12-07 with `git rev-list --count HEAD`.
 
 | Figure | Value |
 |---|---|
-| Parallel sessions finished through the lease registry | 173 (plus 2 running, 1 that died without `end`) |
-| Decisions of the author recorded in the studio's decision register | 160 |
-| Commits in the studio's main repository | 9,386 |
+| Parallel sessions finished through the lease registry | 173 (plus 2 running, 1 that died without `end`), as of 2026-12-05 |
+| Decisions of the author recorded in the studio's decision register | 160, as of 2026-12-05 |
+| Commits in the studio's main repository | 9,662, as of 2026-12-07 |
 | Agents working side by side | 4 (Claude, Codex, Grok, Gemini) |
 
 This repository is the generic core. The internal system around it (session registry with leadership hand-over,
@@ -172,6 +174,8 @@ python3 studio/guard_handoff.py --selftest  # compaction, token, age & wrapper c
 Limits worth knowing: `guard_git.py` is a seatbelt for cooperative agents, not a sandbox. It does not expand shell
 variables or `$(...)` and does not look inside `xargs` or `find -exec`; a command it cannot parse is refused. The
 git hooks in `hooks/` are the part that holds for every process.
+
+`guard_handoff.py` is the same kind of seatbelt. It now treats these as helper launches: `grok -p`, `grok --prompt-file`, `grok agent`, `python -m ...council grok`, a `python -c` string that names a helper, and `xargs` in front of one of those. It still does not expand `$(...)` or variables, and it does not look inside `find -exec`. A command it does not recognize as a helper is allowed: the guard blocks new helpers, it does not block the shell. `grok --help` and `grok version` are allowed. `python3 -c "print(1)"` is allowed.
 
 ## License
 

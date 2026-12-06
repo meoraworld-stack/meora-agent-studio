@@ -14,11 +14,16 @@ How the studio uses it. For a decision that matters, a council folder is opened:
   Plan.md                    the lead's plan: a "Goal" line with a number, "Maximum", a section on what was "Rejected"
 
 `grok` runs Grok headless as the critic: plan mode (reads, never writes), no memory, MCP tools denied, effort and
-model from studio.json. The critic never edits the files it criticises; the owner of the file fixes it. `check`
+model from studio.json, `--output-format json`. A `--rules` line tells the critic not to create files, not to run
+`git init` or `selftest` (plan mode cancels those and the review then ends with no verdict), to leave the
+reproduction command for the owner, and to finish the verdict anyway if a tool returns cancelled. Pass
+`--json-schema` to constrain that verdict. The critic never edits the files it criticises; the owner of the file
+fixes it. `check`
 reports which files and words are missing so a council cannot be declared done on a thin folder.
 """
 import argparse
 import glob
+import json
 import os
 import re
 import shlex
@@ -31,14 +36,25 @@ import grok_launch  # noqa: E402
 
 AGENTS = ('Claude', 'Codex', 'Grok')
 REVIEWERS = ('Codex', 'Grok')
+CRITIC_RULES = (
+    'You are a read-only critic in plan mode. Do not create files, do not run git init, and do not run '
+    'selftest or any command that writes, including in a temporary directory. Plan mode cancels those '
+    'commands and the review then ends with no verdict. Write the reproduction command for the owner; '
+    'the owner runs it. If a tool returns cancelled, still finish the verdict from what you already read. '
+    'At most three substantive remarks, each with a command to reproduce it, then a Not checked section.'
+)
 
 
-def grok_cmd(task, max_turns=40, grok=None, workdir=None, g=None):
+def grok_cmd(task, max_turns=40, grok=None, workdir=None, g=None, json_schema=None):
     g = g or grok_launch.settings()
-    return [grok or grok_launch.grok_bin() or 'grok', '--cwd', workdir or os.getcwd(), '--permission-mode', 'plan',
-            '--no-memory', '-m', g['model'], '--reasoning-effort', g['reasoning_effort'],
-            '--deny', 'MCPTool(*)', '--disallowed-tools', 'search_tool,use_tool',
-            '--max-turns', str(max_turns), '--prompt-file', task]
+    cmd = [grok or grok_launch.grok_bin() or 'grok', '--cwd', workdir or os.getcwd(), '--permission-mode', 'plan',
+           '--no-memory', '-m', g['model'], '--reasoning-effort', g['reasoning_effort'],
+           '--deny', 'MCPTool(*)', '--disallowed-tools', 'search_tool,use_tool',
+           '--max-turns', str(max_turns), '--output-format', 'json', '--rules', CRITIC_RULES,
+           '--prompt-file', task]
+    if json_schema:
+        cmd[1:1] = ['--json-schema', json_schema]
+    return cmd
 
 
 def strip_progress(text):
@@ -50,8 +66,61 @@ def strip_progress(text):
     return text
 
 
+def _json_text(data):
+    """Pull the critic's answer out of one `grok --output-format json` object. Empty if it is only a log."""
+    if isinstance(data, str):
+        return data.strip()
+    if not isinstance(data, dict):
+        return ''
+    for key in ('result', 'response', 'text', 'output'):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    message = data.get('message')
+    if isinstance(message, dict):
+        content = message.get('content')
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+        if isinstance(content, list):
+            parts = []
+            for block in content:
+                if isinstance(block, str):
+                    parts.append(block)
+                elif isinstance(block, dict) and isinstance(block.get('text'), str):
+                    parts.append(block['text'])
+            joined = '\n'.join(p for p in parts if p.strip())
+            if joined.strip():
+                return joined.strip()
+    if any(k in data for k in ('remarks', 'verdict', 'not_checked', 'notChecked')):
+        return json.dumps(data, ensure_ascii=True, indent=2)
+    return ''
+
+
+def answer_text(stdout):
+    """Prefer JSON from `--output-format json`. Fall back to plain text when it is not JSON."""
+    text = (stdout or '').strip()
+    if not text:
+        return ''
+    parsed = None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        for line in reversed(text.splitlines()):
+            line = line.strip()
+            if not line.startswith('{'):
+                continue
+            try:
+                parsed = json.loads(line)
+                break
+            except json.JSONDecodeError:
+                continue
+    if parsed is not None:
+        return strip_progress(_json_text(parsed)).strip()
+    return strip_progress(text).strip()
+
+
 def run_grok(args):
-    cmd = grok_cmd(args.task, args.max_turns)
+    cmd = grok_cmd(args.task, args.max_turns, json_schema=getattr(args, 'json_schema', None))
     if args.print:
         print(' '.join(shlex.quote(c) for c in cmd))
         return 0
@@ -66,7 +135,7 @@ def run_grok(args):
     except subprocess.TimeoutExpired:
         print(f'Grok did not finish in {args.timeout} s; the answer was not written', file=sys.stderr)
         return 1
-    out = strip_progress(p.stdout).strip()
+    out = answer_text(p.stdout)
     if p.returncode != 0 or not out:
         print(f'Grok failed or answered empty (code {p.returncode}); the answer file is untouched. '
               f'stderr: {p.stderr.strip()[-300:]}', file=sys.stderr)
@@ -191,10 +260,19 @@ def selftest():
                 ('stage plan: a Plan.md whose Goal has no number fails', c['np'] == 1)]
     g = grok_launch.settings({'grok': {'model': 'grok-4.7', 'reasoning_effort': 'high'}})
     cmd = ' '.join(grok_cmd('x.md', 40, 'grok', '/work', g))
-    for s in ('--reasoning-effort high', '-m grok-4.7', '--permission-mode plan', 'MCPTool(*)', '--no-memory', '--cwd /work'):
+    for s in ('--reasoning-effort high', '-m grok-4.7', '--permission-mode plan', 'MCPTool(*)',
+              '--no-memory', '--cwd /work', '--output-format json', '--rules', 'git init', 'selftest'):
         res.append((f'grok --print contains {s}', s in cmd))
+    schema_cmd = ' '.join(grok_cmd('x.md', 40, 'grok', '/work', g, json_schema='critic.schema.json'))
+    res.append(('--json-schema is passed only when asked', '--json-schema critic.schema.json' in schema_cmd
+                and '--json-schema' not in cmd))
     res.append(('the work log is cut before the first heading', strip_progress('log\n\n# H\ntext') == '# H\ntext'))
     res.append(('without a log the text is kept', strip_progress('# H\nt') == '# H\nt'))
+    res.append(('json result is the answer', answer_text('{"result": "# Verdict\\nok"}') == '# Verdict\nok'))
+    res.append(('plain text still works', answer_text('# Verdict\nok') == '# Verdict\nok'))
+    res.append(('a json log with an empty result is not an answer',
+                answer_text('{"stopReason": "cancelled", "result": ""}') == ''))
+    res.append(('a schema object is kept', '"remarks"' in answer_text('{"remarks": [{"repro": "x"}]}')))
     for label, ok in res:
         print('ok  ' if ok else 'FAIL', label)
     return 0 if all(ok for _, ok in res) else 1
@@ -212,6 +290,8 @@ def main(argv=None):
     g.add_argument('--max-turns', type=int, default=40)
     g.add_argument('--timeout', type=int, default=900)
     g.add_argument('--print', action='store_true')
+    g.add_argument('--json-schema', dest='json_schema', default=None,
+                   help='optional JSON Schema file passed to grok --json-schema')
     c = sub.add_parser('check')
     c.add_argument('folder')
     c.add_argument('--stage', choices=['0', '1', '2', 'plan'], default='plan')
