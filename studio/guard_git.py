@@ -281,9 +281,10 @@ def unwrap(argv):
     return env, argv
 
 
-def whole_tree(path):
-    """True for a pathspec that names a whole folder or the whole repository: `.`, `..`, `*`, `:/`, `:(top)`, and
-    any exclude (`:!x`, `:^x`, `:(exclude)x`), which means everything but x."""
+def whole_tree(path, cwd=''):
+    """True for a pathspec that names a whole folder or the whole repository: `.`, `..`, `*`, `src/..`, the absolute
+    path of the folder or of one above it, `:/`, `:(top)`, and any exclude (`:!x`, `:^x`, `:(exclude)x`), which
+    means everything but x."""
     p, magic = path, set()
     if p.startswith(':('):
         words, _, p = p[2:].partition(')')
@@ -294,7 +295,11 @@ def whole_tree(path):
             magic.add(p[i])
             i += 1
         p = p[i + 1:] if p[i:i + 1] == ':' else p[i:]
-    return bool(magic & {'!', '^', 'exclude'}) or set(p) <= set('./*')
+    if magic & {'!', '^', 'exclude'}:
+        return True
+    if os.path.isabs(p):
+        p = os.path.relpath(os.path.realpath(p), os.path.realpath(cwd or os.getcwd()))
+    return set(os.path.normpath(p) if p else '.') <= set('./*')
 
 
 def alias_value(opts, sub, cwd):
@@ -417,7 +422,7 @@ def git_problems(argv, env, cwd, guard, depth=0):
     if sub == 'reset':
         safe = '--' in rest and not f & {'--hard', '--soft', '--mixed', '--keep', '--merge'} and \
             all(a in ('-q', '--quiet') for a in head) and bool(paths_after_dd(rest)) and \
-            not any(whole_tree(a) for a in paths_after_dd(rest))
+            not any(whole_tree(a, cwd) for a in paths_after_dd(rest))
         if not safe:
             add('reset')
     elif sub == 'stash':
@@ -443,20 +448,20 @@ def git_problems(argv, env, cwd, guard, depth=0):
         if '--amend' in f:
             add('amend')
         given = paths_after_dd(rest)
-        if guard['require_commit_paths'] and (not given or any(whole_tree(a) for a in given)) or \
-                f & {'-a', '--all', '-i', '--include'}:
+        if guard['require_commit_paths'] and (not given or any(whole_tree(a, cwd) for a in given)) or \
+                f & {'-a', '--all', '-i', '--include', '--pathspec-from-file'}:
             if '--amend' not in f and not f & {'--help'}:
                 add('no_paths')
     if sub == 'add' and guard['block_add_all']:
         words = set(head) | set(paths_after_dd(rest))
-        if not f & {'-n', '--dry-run', '--help'} and (f & {'-A', '--all', '-u', '--update'} or not words or
-                                                       any(whole_tree(w) for w in words if not w.startswith('-'))):
+        if not f & {'-n', '--dry-run', '--help'} and (f & {'-A', '--all', '-u', '--update', '--pathspec-from-file'} or not words or
+                                                       any(whole_tree(w, cwd) for w in words if not w.startswith('-'))):
             add('add_all')
     if sub == 'push':
         if f & {'--force', '-f', '--force-with-lease', '--force-if-includes', '--mirror', '--prune'} or \
                 any(a.startswith('+') or a.startswith('--force-with-lease=') for a in rest):
             add('push_force')
-    if sub == 'rm' and any(whole_tree(a) for a in [w for w in before_dd(rest) if not w.startswith('-')] +
+    if sub == 'rm' and any(whole_tree(a, cwd) for a in [w for w in before_dd(rest) if not w.startswith('-')] +
                            paths_after_dd(rest)):
         add('rm_all')
     if sub == 'worktree' and rest[:1] == ['remove'] and f & {'-f', '--force'} and not any(
@@ -590,6 +595,13 @@ def selftest():
             ("git commit -m x -- '*'", 'no_paths'), ("git commit -m x -- ':!a.py'", 'no_paths'),
             ('git reset -q -- .', 'reset'), ('git reset -q -- :/', 'reset'), ("git reset -q -- ':(top)'", 'reset'),
             ('git add :/', 'add_all'), ("git add -- ':(exclude)a.py'", 'add_all'), ('git rm -r --cached ..', 'rm_all'),
+            ('git commit -m x -- src/..', 'no_paths'), ('git commit -m x -- ./src/../', 'no_paths'),
+            ("git commit -m x -- ':(top)src/..'", 'no_paths'), ('git commit -m x -- ' + repo, 'no_paths'),
+            ('git commit -m x -- ' + repo + '/', 'no_paths'), ('git add src/..', 'add_all'),
+            ('git reset -q -- src/../', 'reset'), ('git add --pathspec-from-file=list.txt', 'add_all'),
+            ('git commit -m x --pathspec-from-file=list.txt -- a.py', 'no_paths'),
+            ('git commit -m x -- ' + os.path.join(repo, 'src', 'a.py'), None), ('git add -- ../other/a.py', None),
+            ('git commit -m x -- src/../docs/a.md', None),
             # a one-off alias runs what it expands to; git never lets an alias replace a git command
             ('git -c alias.s=stash s', 'stash'), ("git -c alias.s='reset --hard' s", 'reset'),
             ("git -c alias.s='!git clean -fd' s", 'clean'), ('git -c alias.status=stash status', None),

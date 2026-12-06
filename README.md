@@ -145,7 +145,7 @@ English; the logic is the same.
 python3 selftest.py            # everything
 python3 studio/leases.py --selftest
 python3 studio/git_rules.py --selftest      # builds real git repos and bare remotes in a temp folder
-python3 studio/guard_git.py --selftest      # 115 command cases
+python3 studio/guard_git.py --selftest      # 127 command cases
 ```
 
 Limits worth knowing: `guard_git.py` is a seatbelt for cooperative agents, not a sandbox. It does not expand shell
