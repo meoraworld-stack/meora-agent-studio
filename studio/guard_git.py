@@ -15,8 +15,10 @@ Wire it in .claude/settings.json:
   echo '{"tool_name":"Bash","tool_input":{"command":"git stash"}}' | python3 studio/guard_git.py
 
 What it understands: `;` `&&` `||` `|` chains, `( … )`, `bash -c '…'` / `sh -c`, leading `VAR=value`,
-`env`, `command`, `nohup`, `time`, `sudo`, `exec`, and the git options that sit before the subcommand
-(`-C dir`, `-c key=value`, `--git-dir`, …). It is a seatbelt for cooperative agents, not a sandbox: it does not
+`env` (also `-S`), `command`, `nohup`, `time`, `sudo`, `exec`, `timeout`, `nice` and a few more wrappers with their
+options, the git options that sit before the subcommand (`-C dir`, `-c key=value`, `--git-dir`, …), git aliases
+(`-c alias.x=…` and the ones saved in the git config, `!shell` aliases included), and paths that name everything
+(`.`, `:/`, `*`, `:(top)`, an exclude like `:!x`), which count as no paths. It is a seatbelt for cooperative agents, not a sandbox: it does not
 expand variables or `$(…)` and does not look inside `xargs` or `find -exec`. A command it cannot parse is
 refused (a broken guard must not silently turn into no guard). Settings live in the "guard" section of
 studio.json: {"require_commit_paths": true, "block_add_all": true, "block_gh_account_switch": true}.
@@ -27,6 +29,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -41,7 +44,7 @@ RULES = {
         '{cmd} stopped: of git reset only unstaging your own files is allowed - git reset -q -- <paths>.',
         'files, index and branch of a working copy are shared by several sessions. --hard, --keep and --merge erase '
         'uncommitted edits; --soft, --mixed and a reset to a commit rewrite the branch everybody commits to; reset '
-        'without paths unstages the neighbours\' work too.',
+        'without paths, or with a path that names everything (., :/, *), unstages the neighbours\' work too.',
         'git reset -q -- <your paths> unstages your files (the files on disk do not change). Undo your own edit by '
         'editing the file; look at it with git diff -- <path>.',
         'need a clean slate - make your own working copy: git worktree add .worktrees/<name> -b <branch>; fix a '
@@ -93,7 +96,8 @@ RULES = {
         'git commit -m "..." -- <path> [<path> ...].',
         'many files in your task folder - name the folder: git commit -m "..." -- <task folder>.',
         'git add your files, then git commit without paths (between the two commands another session adds its own); '
-        'git commit -a (takes all modified files); git commit -i -- <paths> (adds the whole index to the paths).'),
+        'git commit -a (takes all modified files); git commit -i -- <paths> (adds the whole index to the paths); '
+        'a path that names everything (-- ., -- :/, -- *, an exclude like -- \':!x\').'),
     'push_force': (
         '{cmd} stopped: a forced push rewrites or deletes branches on the remote.',
         'a plain push passes only if your history continues the remote branch. --force, --force-with-lease, '
@@ -202,7 +206,19 @@ RULES = {
 PARTS = git_rules.PARTS
 SEPARATORS = set(';&|()<>')
 SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
-WRAPPERS = {'command', 'exec', 'nohup', 'builtin', 'time', 'sudo', 'env'}
+# wrapper -> (its options that take a value, positional words before the command)
+WRAPPERS = {'command': ((), 0), 'builtin': ((), 0), 'exec': (('-a',), 0), 'nohup': ((), 0), 'time': (('-o', '-f'), 0),
+            'sudo': (('-u', '-g', '-h', '-p', '-C', '-D', '-R', '-T', '-U', '--user', '--group'), 0),
+            'env': (('-u', '-C', '-P', '--unset', '--chdir'), 0), 'nice': (('-n', '--adjustment'), 0),
+            'timeout': (('-s', '-k', '--signal', '--kill-after'), 1), 'stdbuf': (('-i', '-o', '-e'), 0),
+            'caffeinate': (('-t', '-w'), 0), 'chronic': ((), 0), 'ionice': (('-c', '-n', '-p'), 0)}
+# git commands that git never lets an alias override; any other subcommand may be an alias and is looked up
+BUILTIN = set('''add am annotate apply archive bisect blame branch bundle cat-file check-ignore checkout cherry
+cherry-pick clean clone commit commit-graph config count-objects describe diff diff-files diff-index diff-tree
+difftool fetch for-each-ref format-patch fsck gc grep hash-object help init log ls-files ls-remote ls-tree
+maintenance merge merge-base mergetool mv notes prune pull push range-diff read-tree rebase reflog remote repack
+replace reset restore rev-list rev-parse revert rm shortlog show show-ref sparse-checkout stash status submodule
+switch symbolic-ref tag update-index update-ref var verify-commit version whatchanged worktree write-tree'''.split())
 GIT_VALUE = {'-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env'}
 ASSIGN = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')
 DEFAULTS = {'require_commit_paths': True, 'block_add_all': True, 'block_gh_account_switch': True}
@@ -231,7 +247,7 @@ def split(text):
 
 
 def unwrap(argv):
-    """(environment assignments, real argv): drop VAR=value, env, command, nohup, time, sudo, exec."""
+    """(environment assignments, real argv): drop VAR=value and the wrappers in WRAPPERS with their options."""
     env = {}
     while argv:
         head = os.path.basename(argv[0])
@@ -240,15 +256,64 @@ def unwrap(argv):
             env[k] = v
             argv = argv[1:]
         elif head in WRAPPERS:
+            takes, positional = WRAPPERS[head]
             argv = argv[1:]
-            while argv and (argv[0].startswith('-') or ASSIGN.match(argv[0])) and head in ('env', 'sudo', 'nohup', 'time'):
-                if ASSIGN.match(argv[0]):
-                    k, v = argv[0].split('=', 1)
+            while argv:
+                a = argv[0]
+                if a == '--':
+                    argv = argv[1:]
+                    break
+                if head in ('env', 'sudo') and ASSIGN.match(a):
+                    k, v = a.split('=', 1)
                     env[k] = v
-                argv = argv[1:]
+                    argv = argv[1:]
+                elif head == 'env' and a.split('=', 1)[0] in ('-S', '--split-string'):
+                    text = a.split('=', 1)[1] if '=' in a else (argv[1] if len(argv) > 1 else '')
+                    argv = shlex.split(text) + argv[1 if '=' in a else 2:]
+                    break
+                elif a.startswith('-') and a != '-':
+                    argv = argv[2:] if a in takes else argv[1:]
+                else:
+                    break
+            argv = argv[positional:]
         else:
             break
     return env, argv
+
+
+def whole_tree(path):
+    """True for a pathspec that names a whole folder or the whole repository: `.`, `..`, `*`, `:/`, `:(top)`, and
+    any exclude (`:!x`, `:^x`, `:(exclude)x`), which means everything but x."""
+    p, magic = path, set()
+    if p.startswith(':('):
+        words, _, p = p[2:].partition(')')
+        magic = {w.strip().split(':')[0] for w in words.split(',')}
+    elif p.startswith(':'):
+        i = 1
+        while i < len(p) and p[i] in '/!^':
+            magic.add(p[i])
+            i += 1
+        p = p[i + 1:] if p[i:i + 1] == ':' else p[i:]
+    return bool(magic & {'!', '^', 'exclude'}) or set(p) <= set('./*')
+
+
+def alias_value(opts, sub, cwd):
+    """The text of alias.<sub> when sub is not a git command: from `-c alias.<sub>=...` or from the git config."""
+    if not sub or sub.startswith('-') or sub in BUILTIN:
+        return None
+    for name, value in reversed(opts):
+        if name == '-c' and value and value.split('=', 1)[0].lower() == 'alias.' + sub.lower():
+            return value.split('=', 1)[1] if '=' in value else ''
+    where = cwd
+    for name, value in opts:
+        if name == '-C' and value:
+            where = os.path.join(where, os.path.expanduser(value))
+    try:
+        out = subprocess.run(['git', '-C', where, 'config', '--get', 'alias.' + sub], capture_output=True, text=True,
+                             timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() if out.returncode == 0 else None
 
 
 def git_parts(argv):
@@ -314,6 +379,12 @@ def git_problems(argv, env, cwd, guard, depth=0):
     """Rule names (with the command text) that this git command breaks."""
     found = []
     opts, sub, rest = git_parts(argv)
+    alias = alias_value(opts, sub, cwd) if depth < 4 else None
+    if alias:  # git runs the alias, so check what it expands to
+        if alias.startswith('!'):
+            return [x for c in split(alias[1:]) for x in command_problems(c, cwd, guard, depth + 1)]
+        at = len(argv) - len(rest) - 1
+        return git_problems(argv[:at] + shlex.split(alias) + rest, env, cwd, guard, depth + 1)
     cmd = ' '.join(['git', sub] + rest[:2]).strip()
     f, head = flags(rest), before_dd(rest)
 
@@ -345,7 +416,8 @@ def git_problems(argv, env, cwd, guard, depth=0):
                 add('global_identity')
     if sub == 'reset':
         safe = '--' in rest and not f & {'--hard', '--soft', '--mixed', '--keep', '--merge'} and \
-            all(a in ('-q', '--quiet') for a in head) and bool(paths_after_dd(rest))
+            all(a in ('-q', '--quiet') for a in head) and bool(paths_after_dd(rest)) and \
+            not any(whole_tree(a) for a in paths_after_dd(rest))
         if not safe:
             add('reset')
     elif sub == 'stash':
@@ -370,19 +442,22 @@ def git_problems(argv, env, cwd, guard, depth=0):
     if sub == 'commit':
         if '--amend' in f:
             add('amend')
-        if guard['require_commit_paths'] and not ('--' in rest and paths_after_dd(rest)) or f & {'-a', '--all', '-i', '--include'}:
+        given = paths_after_dd(rest)
+        if guard['require_commit_paths'] and (not given or any(whole_tree(a) for a in given)) or \
+                f & {'-a', '--all', '-i', '--include'}:
             if '--amend' not in f and not f & {'--help'}:
                 add('no_paths')
     if sub == 'add' and guard['block_add_all']:
         words = set(head) | set(paths_after_dd(rest))
         if not f & {'-n', '--dry-run', '--help'} and (f & {'-A', '--all', '-u', '--update'} or not words or
-                                                       words & {'.', ':/', '*', ':(top)'}):
+                                                       any(whole_tree(w) for w in words if not w.startswith('-'))):
             add('add_all')
     if sub == 'push':
         if f & {'--force', '-f', '--force-with-lease', '--force-if-includes', '--mirror', '--prune'} or \
                 any(a.startswith('+') or a.startswith('--force-with-lease=') for a in rest):
             add('push_force')
-    if sub == 'rm' and ({'.', ':/', '*', ':(top)'} & set(before_dd(rest) + paths_after_dd(rest))):
+    if sub == 'rm' and any(whole_tree(a) for a in [w for w in before_dd(rest) if not w.startswith('-')] +
+                           paths_after_dd(rest)):
         add('rm_all')
     if sub == 'worktree' and rest[:1] == ['remove'] and f & {'-f', '--force'} and not any(
             under_temp(os.path.join(cwd, a)) for a in rest[1:] if not a.startswith('-')):
@@ -509,6 +584,19 @@ def selftest():
             ('FOO=1 git stash', 'stash'), ('env GIT_PAGER=cat git stash', 'stash'), ('command git clean -f', 'clean'),
             ('nohup git push -f &', 'push_force'), ('sudo git clean -f', 'clean'),
             ('(git stash)', 'stash'), ('git -C /repo -c x.y=z stash', 'stash'),
+            # paths that name everything are no paths at all
+            ('git commit -m x -- src/a.py', None), ('git reset -q -- src/', None), ('git add -- ../lib/a.py', None),
+            ('git commit -m x -- .', 'no_paths'), ('git commit -m x -- :/', 'no_paths'),
+            ("git commit -m x -- '*'", 'no_paths'), ("git commit -m x -- ':!a.py'", 'no_paths'),
+            ('git reset -q -- .', 'reset'), ('git reset -q -- :/', 'reset'), ("git reset -q -- ':(top)'", 'reset'),
+            ('git add :/', 'add_all'), ("git add -- ':(exclude)a.py'", 'add_all'), ('git rm -r --cached ..', 'rm_all'),
+            # a one-off alias runs what it expands to; git never lets an alias replace a git command
+            ('git -c alias.s=stash s', 'stash'), ("git -c alias.s='reset --hard' s", 'reset'),
+            ("git -c alias.s='!git clean -fd' s", 'clean'), ('git -c alias.status=stash status', None),
+            # wrappers with their own options
+            ('command -p git stash', 'stash'), ('timeout 5 git reset --hard', 'reset'),
+            ('timeout -s KILL 5 git stash', 'stash'), ('nice -n 5 git clean -f', 'clean'),
+            ('sudo -u root git stash', 'stash'), ("env -S 'git stash'", 'stash'), ('timeout 60 git push origin main', None),
             ('git worktree remove --force ' + os.path.join(repo, 'wt'), 'worktree_force'),
             ('rm -rf ' + repo, 'rm_tree'), ('rm -rf ' + os.path.join(repo, '.git'), 'rm_tree'),
             ('git commit -m "unbalanced', 'broken'),
@@ -523,6 +611,20 @@ def selftest():
             ok = got == expect
             bad += not ok
             print(('ok   ' if ok else 'FAIL ') + f'{command!r} -> {got}' + ('' if ok else f' (expected {expect})'))
+        # an alias saved in the repository's config is looked up too
+        real = os.path.join(tmp, 'real')
+        os.makedirs(real)
+        quiet = {'capture_output': True, 'text': True}
+        subprocess.run(['git', 'init', '-q', real], **quiet)
+        subprocess.run(['git', '-C', real, 'config', 'alias.wipe', 'reset --hard'], **quiet)
+        subprocess.run(['git', '-C', real, 'config', 'alias.tidy', '!git stash && git clean -fd'], **quiet)
+        for command, expect in (('git wipe', 'reset'), ('git tidy', 'stash'), ('git -C real wipe', 'reset')):
+            found = problems(command, cwd=real if 'real' not in command else tmp)
+            got = found[0][0] if found else None
+            ok = got == expect
+            bad += not ok
+            print(('ok   ' if ok else 'FAIL ') + f'{command!r} (alias in the repository config) -> {got}' +
+                  ('' if ok else f' (expected {expect})'))
         # the hook entry: a deny verdict carries all five parts; an allowed command gives no verdict
         v = verdict({'tool_name': 'Bash', 'tool_input': {'command': 'git stash'}, 'cwd': repo})
         reason = v['hookSpecificOutput']['permissionDecisionReason'] if v else ''

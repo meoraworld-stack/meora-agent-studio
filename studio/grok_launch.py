@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Launch Grok (Grok Build CLI) as a working participant of the studio: pinned model, no inherited baggage.
 
-  python3 studio/grok_launch.py [--ask] [--] [grok args...]   open Grok with the studio model and settings
+  python3 studio/grok_launch.py [--ask] [--] [grok args...]   open Grok with the studio model and settings;
+                     the mode is bypassPermissions (the studio's agents run unattended behind the git hooks),
+                     --ask or your own --permission-mode keeps Grok's permission prompts
   python3 studio/grok_launch.py --print [grok args...]        show the command, do not run it
   python3 studio/grok_launch.py --check                       where grok is, which model, which environment
   python3 studio/grok_launch.py --inspect                     live check: `grok inspect --json` against the deny lists

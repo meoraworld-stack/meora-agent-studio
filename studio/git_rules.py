@@ -297,6 +297,9 @@ def rewrites(lines, remote, env=None):
 
 
 def pre_push(args):
+    # push sends the real objects: a local `git replace` or graft must not change the history the checks below read
+    os.environ['GIT_NO_REPLACE_OBJECTS'] = '1'
+    os.environ['GIT_GRAFT_FILE'] = os.devnull
     refs = sys.stdin.buffer.read()
     url = args[1] if len(args) > 1 else (args[0] if args else '')
     data = config.load()
@@ -357,7 +360,7 @@ def run_hooks_check(cfg_path, personal, prefix):
         (work / 'b.txt').unlink()
         head = git('rev-parse', 'HEAD', cwd=work).stdout.strip()
         refs = 'refs/heads/main %s refs/heads/main %s\n' % (head, '0' * 40)
-        for url in ('https://github.com/someone-else/x.git', 'git@github.com:example-studio/x.git'):
+        for url in ('https://github.com/someone-else/x.git', 'git@github.com:someone-else/x.git'):
             out = subprocess.run([hooks + '/pre-push', 'origin', url], cwd=work, env=env, input=refs,
                                  capture_output=True, text=True)
             assert out.returncode != 0 and url in out.stderr, 'pre-push must refuse ' + url
@@ -496,6 +499,19 @@ def run_rewrite_check(cfg_path, personal):
              git(a, 'push', '-q', '--force', 'origin', 'r4', ok=False), 'refs/heads/r4', before, words)
         case('push +r4:r4 that rewrites a branch is refused',
              git(a, 'push', '-q', 'origin', '+r4:r4', ok=False), 'refs/heads/r4', before, words)
+        # a local replace ref or graft that adopts the remote tip as a parent must not hide the rewrite
+        mine = git(a, 'rev-parse', 'r4').stdout.strip()
+        git(a, 'replace', '--graft', mine, 'r4~1', before)
+        case('a forced push behind `git replace --graft <new> <parent> <remote tip>` is refused',
+             git(a, 'push', '-q', '--force', 'origin', 'r4', ok=False), 'refs/heads/r4', before, words[:1])
+        git(a, 'replace', '-d', mine)
+        grafts = a / '.git' / 'info' / 'grafts'
+        grafts.parent.mkdir(exist_ok=True)
+        grafts.write_text('%s %s %s\n' % (git(a, 'rev-parse', 'r4').stdout.strip(),
+                                          git(a, 'rev-parse', 'r4~1').stdout.strip(), before))
+        case('a forced push behind a graft that adopts the remote tip is refused',
+             git(a, 'push', '-q', '--force', 'origin', 'r4', ok=False), 'refs/heads/r4', before, words[:1])
+        grafts.unlink()
         git(a, 'tag', 't1', 'r4')
         git(a, 'push', '-q', 'origin', 't1')
         git(a, 'tag', '-f', 't1', 'r4~1')
@@ -569,6 +585,12 @@ def selftest():
     for rule in RULES.values():
         text = render(rule, **values)
         assert all('\n' + label in text for _, label in PARTS[1:]), 'every refusal has five parts'
+    https_only = ['https://github.com/example-studio/']
+    assert not push_ok('git@github.com:example-studio/x.git', https_only), 'the ssh form passes only when it is listed'
+    assert push_ok('git@github.com:example-studio/x.git', https_only + ['git@github.com:example-studio/']), \
+        'a listed ssh prefix passes'
+    assert not push_ok('git@github.com:example-studio/../other/x.git', ['git@github.com:example-studio/']), \
+        'a .. in the path does not climb out of the prefix'
     assert named('refs/heads/main') == 'branch main', 'a branch is named by its short name'
     assert named('refs/tags/v1') == 'ref refs/tags/v1', 'another ref is named in full'
     assert rewrites(['refs/heads/x %s refs/heads/x %s' % ('1' * 40, '0' * 40)], 'origin') == [], 'a new branch drops nothing'

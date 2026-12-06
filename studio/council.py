@@ -51,13 +51,13 @@ def strip_progress(text):
 
 
 def run_grok(args):
-    if not os.path.isfile(args.task):
-        print(f'no task file: {args.task}', file=sys.stderr)
-        return 1
     cmd = grok_cmd(args.task, args.max_turns)
     if args.print:
         print(' '.join(shlex.quote(c) for c in cmd))
         return 0
+    if not os.path.isfile(args.task):
+        print(f'no task file: {args.task}', file=sys.stderr)
+        return 1
     if not grok_launch.grok_bin():
         print('no grok in PATH', file=sys.stderr)
         return 1

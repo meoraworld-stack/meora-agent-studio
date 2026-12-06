@@ -19,10 +19,10 @@ git clone https://github.com/meoraworld-stack/meora-agent-studio.git && cd meora
 | Tool | What it does |
 |---|---|
 | [`studio/leases.py`](studio/leases.py) | **Leases on shared resources.** A device, a port, a signing identity, a GPU can have one user at a time. Claim, release, reclaim after a crash, or `hold` a resource while a command runs. Atomic under `flock`, token-protected, refuses with a next step. |
-| [`studio/git_rules.py`](studio/git_rules.py) + [`hooks/`](hooks) | **Git guard for every process** (agents, SSH, cron): author and committer email, push only to the studio's own GitHub, and no push that drops commits on the remote (rewrite, unfetched remote tip, deleting `main`, deleting a branch whose commits live nowhere else). Catches merges and cherry-picks, which never run `pre-commit`. |
-| [`studio/guard_git.py`](studio/guard_git.py) | **Claude Code `PreToolUse` hook** that refuses the git commands that wreck a shared working copy: `stash`, `clean`, `reset --hard`, `checkout -- .`, `add -A`, bare `commit`, `--amend`, force push, `branch -D`, `rm -rf` of a repository, hook bypasses, `gh auth switch`. |
+| [`studio/git_rules.py`](studio/git_rules.py) + [`hooks/`](hooks) | **Git guard for every process** (agents, SSH, cron): author and committer email, push only to the studio's own GitHub, and no push that drops commits on the remote (rewrite, unfetched remote tip, deleting `main`, deleting a branch whose commits live nowhere else), with local `git replace` and grafts ignored. Catches merges and cherry-picks, which never run `pre-commit`. |
+| [`studio/guard_git.py`](studio/guard_git.py) | **Claude Code `PreToolUse` hook** that refuses the git commands that wreck a shared working copy: `stash`, `clean`, `reset --hard`, `checkout -- .`, `add -A`, bare `commit` (or `commit -- .`), `--amend`, force push, `branch -D`, `rm -rf` of a repository, hook bypasses, `gh auth switch`, also when hidden in a git alias or behind `timeout`, `nice`, `sudo`. |
 | [`studio/council.py`](studio/council.py) | **Council of models.** Runs Grok headless as a read-only critic (`--permission-mode plan`, no memory, MCP denied) and checks that a council folder is complete before a decision is called made. |
-| [`studio/grok_launch.py`](studio/grok_launch.py) | **Grok launcher.** Pins the model, switches off Claude-compatibility inheritance (agents, hooks, MCP, rules from `~/.claude`), and `--inspect` verifies against `grok inspect --json` that nothing denied was loaded. |
+| [`studio/grok_launch.py`](studio/grok_launch.py) | **Grok launcher.** Pins the model, switches off Claude-compatibility inheritance (agents, hooks, MCP, rules from `~/.claude`), and `--inspect` verifies against `grok inspect --json` that nothing denied was loaded. Opens Grok in `bypassPermissions` (the studio's agents run unattended behind the git hooks); `--ask` keeps Grok's permission prompts. |
 
 Every refusal in the tools has the same five parts: **what** was stopped, **why**, **how to fix**, **what to do
 instead**, and **what is already ruled out**. An agent that gets a bare "no" tries the next workaround; an agent that
@@ -95,7 +95,7 @@ broken (a work email in public history, a force push over a neighbour's commits)
 ```bash
 git clone https://github.com/meoraworld-stack/meora-agent-studio.git && cd meora-agent-studio
 python3 selftest.py                         # all self-checks, ~7 s
-cp studio.example.json studio.json          # then edit: your email, your GitHub account
+cp studio.example.json studio.json          # then edit: your email, your GitHub account (https and ssh forms)
 
 # 1. git guard for this repository
 git config core.hooksPath "$PWD/hooks"
@@ -106,12 +106,12 @@ git config core.hooksPath "$PWD/hooks"
 python3 studio/leases.py start "Night run"
 export STUDIO_SESSION="Night run"
 python3 studio/leases.py claim device:test-phone
-python3 studio/leases.py hold port:8080 --wait 30 -- python3 -m http.server 8080
+python3 studio/leases.py hold port:8080 --wait 30 -- python3 -c "print('port 8080 is mine')"  # claim, run, release; waits up to 30 min if busy
 python3 studio/leases.py status
 python3 studio/leases.py end
 
 # 4. council: Grok as the read-only critic, then check the folder
-python3 studio/council.py grok task.md answer.md --print     # show the command first
+python3 studio/council.py grok examples/council/run/00_Question.md answer.md --print   # show the Grok command first
 python3 studio/council.py check examples/council/run
 ```
 
@@ -145,7 +145,7 @@ English; the logic is the same.
 python3 selftest.py            # everything
 python3 studio/leases.py --selftest
 python3 studio/git_rules.py --selftest      # builds real git repos and bare remotes in a temp folder
-python3 studio/guard_git.py --selftest      # 90 command cases
+python3 studio/guard_git.py --selftest      # 115 command cases
 ```
 
 Limits worth knowing: `guard_git.py` is a seatbelt for cooperative agents, not a sandbox. It does not expand shell

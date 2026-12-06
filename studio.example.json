@@ -5,17 +5,17 @@
     "previous_emails": []
   },
   "github": {
-    "push_prefixes": ["https://github.com/example-studio/"],
+    "push_prefixes": ["https://github.com/example-studio/", "git@github.com:example-studio/"],
     "previous_prefixes": []
   },
   "grok": {
     "model": "grok-4.7",
     "reasoning_effort": "high",
     "deny_mcp_servers": ["work-tracker", "work-chat"],
-    "deny_mcp_prefixes": ["vendor_"]
+    "deny_mcp_prefixes": ["vendor_"],
+    "required_instructions": ["AGENTS.md"]
   },
   "leases": {
-    "ttl_minutes": 240,
     "resources": ["device:test-phone", "device:test-tablet", "port:8080", "signing", "gpu"]
   }
 }
